@@ -62,7 +62,7 @@ io.on("connection",(socket) =>{
 app.get("/messages", ensureDb, async(req,res) =>{
     const {sender,receiver} = req.query
     try{
-
+        res.set("Cache-Control", "no-store")
         const messages = await Messages.find({
             $or:[
                 {sender,receiver},
@@ -75,6 +75,22 @@ app.get("/messages", ensureDb, async(req,res) =>{
     }catch(e){
         return res.status(500).json({message: "Error fetching messages"})
         
+    }
+})
+
+app.get("/messages/incoming", ensureDb, async(req,res) =>{
+    const {receiver} = req.query
+    if (!receiver) {
+        return res.status(400).json({message: "receiver is required"})
+    }
+    try{
+        res.set("Cache-Control", "no-store")
+        const incoming = await Messages.find({receiver})
+            .select("sender createdAt")
+            .sort({createdAt: -1})
+        res.json(incoming)
+    }catch(e){
+        return res.status(500).json({message: "Error fetching incoming messages"})
     }
 })
 
@@ -99,10 +115,11 @@ app.post("/messages", ensureDb, async(req,res) =>{
 app.get("/users", ensureDb, async(req,res) =>{
     const {currentUser} = req.query;
     try{
-   const users = await User.find({username: {$ne:currentUser}}) 
-   res.json(users)    
+        res.set("Cache-Control", "no-store")
+        const users = await User.find({username: {$ne:currentUser}}).select("-password")
+        res.json(users)
     }catch(e){
-        res.json({message:"Error fetching Users"})
+        res.status(500).json({message:"Error fetching Users"})
     }
 })
 

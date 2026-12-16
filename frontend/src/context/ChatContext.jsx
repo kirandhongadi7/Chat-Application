@@ -3,6 +3,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -11,14 +12,44 @@ import { useAuth } from "./AuthContext";
 
 const ChatContext = createContext(null);
 
-const POLL_INTERVAL_MS = 2500;
+const MESSAGE_POLL_MS = 2000;
+const SIDEBAR_POLL_MS = 3000;
+
+function getReadMapKey(username) {
+  return `chat_last_read_${username}`;
+}
+
+function loadReadMap(username) {
+  if (!username) return {};
+  try {
+    const raw = localStorage.getItem(getReadMapKey(username));
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveReadMap(username, map) {
+  if (!username) return;
+  localStorage.setItem(getReadMapKey(username), JSON.stringify(map));
+}
+
+function haveMessagesChanged(prev, next) {
+  const prevSynced = prev.filter(
+    (m) => !(typeof m._id === "string" && m._id.startsWith("temp-"))
+  );
+  if (prevSynced.length !== next.length) return true;
+  if (next.length === 0) return false;
+  return prevSynced[prevSynced.length - 1]._id !== next[next.length - 1]._id;
+}
 
 export function ChatProvider({ children }) {
   const { user } = useAuth();
-  const [users, setUsers] = useState([]);
+  const [rawUsers, setRawUsers] = useState([]);
   const [selectedUser, setSelectedUser] = useState(null);
   const [messages, setMessages] = useState([]);
   const [unreadCounts, setUnreadCounts] = useState({});
+  const [latestIncomingAt, setLatestIncomingAt] = useState({});
   const [loadingUsers, setLoadingUsers] = useState(false);
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [error, setError] = useState("");
@@ -29,19 +60,88 @@ export function ChatProvider({ children }) {
     selectedUserRef.current = selectedUser;
   }, [selectedUser]);
 
-  const fetchUsers = useCallback(async () => {
-    if (!user?.username) return;
-    setLoadingUsers(true);
-    setError("");
-    try {
-      const { data } = await api.get("/users", {
-        params: { currentUser: user.username },
+  const markUserRead = useCallback(
+    (partner, timestampMs = Date.now()) => {
+      if (!user?.username || !partner) return;
+      const readMap = loadReadMap(user.username);
+      if ((readMap[partner] || 0) < timestampMs) {
+        readMap[partner] = timestampMs;
+        saveReadMap(user.username, readMap);
+      }
+      setUnreadCounts((prev) => {
+        if (!prev[partner]) return prev;
+        const next = { ...prev };
+        delete next[partner];
+        return next;
       });
-      setUsers(Array.isArray(data) ? data : []);
-    } catch (err) {
-      setError(err.response?.data?.message || "Failed to load users.");
-    } finally {
-      setLoadingUsers(false);
+    },
+    [user?.username]
+  );
+
+  const fetchUsers = useCallback(
+    async ({ showLoader = true } = {}) => {
+      if (!user?.username) return;
+      if (showLoader) {
+        setLoadingUsers(true);
+        setError("");
+      }
+      try {
+        const { data } = await api.get("/users", {
+          params: { currentUser: user.username },
+        });
+        setRawUsers(Array.isArray(data) ? data : []);
+      } catch (err) {
+        if (showLoader) {
+          setError(err.response?.data?.message || "Failed to load users.");
+        }
+      } finally {
+        if (showLoader) {
+          setLoadingUsers(false);
+        }
+      }
+    },
+    [user?.username]
+  );
+
+  const fetchIncoming = useCallback(async () => {
+    if (!user?.username) return;
+    try {
+      const { data } = await api.get("/messages/incoming", {
+        params: { receiver: user.username },
+      });
+      if (!Array.isArray(data)) return;
+
+      const readMap = loadReadMap(user.username);
+      const nextUnread = {};
+      const nextLatest = {};
+
+      for (const item of data) {
+        if (!item?.sender || !item?.createdAt) continue;
+        const msgTime = new Date(item.createdAt).getTime();
+        if (Number.isNaN(msgTime)) continue;
+
+        if (!nextLatest[item.sender] || msgTime > nextLatest[item.sender]) {
+          nextLatest[item.sender] = msgTime;
+        }
+
+        if (item.sender === selectedUserRef.current) {
+          if ((readMap[item.sender] || 0) < msgTime) {
+            readMap[item.sender] = msgTime;
+            saveReadMap(user.username, readMap);
+          }
+          continue;
+        }
+
+        const lastRead = readMap[item.sender] || 0;
+        if (msgTime > lastRead) {
+          nextUnread[item.sender] = (nextUnread[item.sender] || 0) + 1;
+        }
+      }
+
+      setLatestIncomingAt(nextLatest);
+      setUnreadCounts(nextUnread);
+    } catch {
+      // Ignore transient background poll errors
     }
   }, [user?.username]);
 
@@ -58,7 +158,19 @@ export function ChatProvider({ children }) {
         });
         if (selectedUserRef.current !== partner) return;
         const serverMessages = Array.isArray(data) ? data : [];
+
+        const latestServerTime = serverMessages.reduce((max, m) => {
+          const t = m?.createdAt ? new Date(m.createdAt).getTime() : 0;
+          return t > max ? t : max;
+        }, 0);
+        if (latestServerTime > 0) {
+          markUserRead(partner, latestServerTime);
+        }
+
         setMessages((prev) => {
+          if (!showLoader && !haveMessagesChanged(prev, serverMessages)) {
+            return prev;
+          }
           const pending = prev.filter(
             (m) => typeof m._id === "string" && m._id.startsWith("temp-")
           );
@@ -75,7 +187,7 @@ export function ChatProvider({ children }) {
         }
       }
     },
-    [user?.username]
+    [user?.username, markUserRead]
   );
 
   const selectUser = useCallback(
@@ -83,38 +195,51 @@ export function ChatProvider({ children }) {
       if (!user?.username || !username) return;
       setSelectedUser(username);
       selectedUserRef.current = username;
-      setUnreadCounts((prev) => {
-        if (!prev[username]) return prev;
-        const next = { ...prev };
-        delete next[username];
-        return next;
-      });
+      markUserRead(username, Date.now());
       await fetchConversation(username, { showLoader: true });
     },
-    [user?.username, fetchConversation]
+    [user?.username, markUserRead, fetchConversation]
   );
 
   useEffect(() => {
     if (!user?.username) {
-      setUsers([]);
+      setRawUsers([]);
       setSelectedUser(null);
       setMessages([]);
       setUnreadCounts({});
+      setLatestIncomingAt({});
       return;
     }
 
-    fetchUsers();
-  }, [user?.username, fetchUsers]);
+    fetchUsers({ showLoader: true });
+    fetchIncoming();
+
+    const sidebarTimer = setInterval(() => {
+      fetchUsers({ showLoader: false });
+      fetchIncoming();
+    }, SIDEBAR_POLL_MS);
+
+    return () => clearInterval(sidebarTimer);
+  }, [user?.username, fetchUsers, fetchIncoming]);
 
   useEffect(() => {
     if (!user?.username || !selectedUser) return;
 
-    const timerId = setInterval(() => {
+    const messageTimer = setInterval(() => {
       fetchConversation(selectedUser, { showLoader: false });
-    }, POLL_INTERVAL_MS);
+    }, MESSAGE_POLL_MS);
 
-    return () => clearInterval(timerId);
+    return () => clearInterval(messageTimer);
   }, [user?.username, selectedUser, fetchConversation]);
+
+  const users = useMemo(() => {
+    return [...rawUsers].sort((a, b) => {
+      const timeA = latestIncomingAt[a.username] || 0;
+      const timeB = latestIncomingAt[b.username] || 0;
+      if (timeB !== timeA) return timeB - timeA;
+      return a.username.localeCompare(b.username);
+    });
+  }, [rawUsers, latestIncomingAt]);
 
   const sendMessage = async (text) => {
     const trimmed = text.trim();

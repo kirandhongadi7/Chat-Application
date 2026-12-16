@@ -2,7 +2,9 @@ const express = require("express")
 const cors = require("cors")
 const { connectDb } = require("./db/db.connect")
 const dns = require("dns")
-dns.setServers(["8.8.8.8","1.1.1.1"])
+if (!process.env.VERCEL) {
+    dns.setServers(["8.8.8.8","1.1.1.1"])
+}
 require("dotenv").config()
 const {Server} = require("socket.io")
 const http = require("http")
@@ -11,7 +13,10 @@ const app = express()
 const server = http.createServer(app)
 const io = new Server(server,{
     cors:{
-        origin: "http://localhost:3000"
+        origin: [
+            "http://localhost:3000",
+            process.env.CLIENT_URL,
+        ].filter(Boolean)
     }
 })
 const Messages = require("./models/Messages")
@@ -25,10 +30,19 @@ const User = require("./models/User")
 
 
 
+const ensureDb = async (req, res, next) => {
+    try {
+        await connectDb();
+        next();
+    } catch (err) {
+        res.status(500).json({ message: "Database connection failed", error: err.message });
+    }
+};
+
 app.get("/", (req,res) =>{
     res.send("Working fine")
 })
-app.use("/auth",authRouter)
+app.use("/auth", ensureDb, authRouter)
 
 io.on("connection",(socket) =>{
     console.log("User connected", socket.id);
@@ -45,7 +59,7 @@ io.on("connection",(socket) =>{
     })
 })
 
-app.get("/messages", async(req,res) =>{
+app.get("/messages", ensureDb, async(req,res) =>{
     const {sender,receiver} = req.query
     try{
 
@@ -64,7 +78,7 @@ app.get("/messages", async(req,res) =>{
     }
 })
 
-app.get("/users",async(req,res) =>{
+app.get("/users", ensureDb, async(req,res) =>{
     const {currentUser} = req.query;
     try{
    const users = await User.find({username: {$ne:currentUser}}) 
@@ -75,12 +89,16 @@ app.get("/users",async(req,res) =>{
 })
 
 const PORT = process.env.PORT || 5001
-connectDb()
-    .then(() => {
-        server.listen(PORT, () => {
-            console.log("Server started successfully");
+if (!process.env.VERCEL) {
+    connectDb()
+        .then(() => {
+            server.listen(PORT, () => {
+                console.log("Server started successfully");
+            });
+        })
+        .catch((err) => {
+            console.log("MongoDB connection failed:", err);
         });
-    })
-    .catch((err) => {
-        console.log("MongoDB connection failed:", err);
-    });
+}
+
+module.exports = app;

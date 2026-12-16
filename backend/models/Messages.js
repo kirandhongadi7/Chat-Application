@@ -11,6 +11,14 @@ const messagesSchema = new mongoose.Schema({
     message:{
         type: String,
         required: true,
+    },
+    read:{
+        type: Boolean,
+        default: false,
+    },
+    readAt:{
+        type: Date,
+        default: null,
     }
 },
 {

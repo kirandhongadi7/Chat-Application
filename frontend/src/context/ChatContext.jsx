@@ -12,27 +12,10 @@ import { useAuth } from "./AuthContext";
 
 const ChatContext = createContext(null);
 
-const MESSAGE_POLL_MS = 2000;
+const MESSAGE_POLL_MS = 1500;
 const SIDEBAR_POLL_MS = 3000;
-
-function getReadMapKey(username) {
-  return `chat_last_read_${username}`;
-}
-
-function loadReadMap(username) {
-  if (!username) return {};
-  try {
-    const raw = localStorage.getItem(getReadMapKey(username));
-    return raw ? JSON.parse(raw) : {};
-  } catch {
-    return {};
-  }
-}
-
-function saveReadMap(username, map) {
-  if (!username) return;
-  localStorage.setItem(getReadMapKey(username), JSON.stringify(map));
-}
+const TYPING_THROTTLE_MS = 1500;
+const TYPING_STOP_DELAY_MS = 2000;
 
 function haveMessagesChanged(prev, next) {
   const prevSynced = prev.filter(
@@ -40,7 +23,10 @@ function haveMessagesChanged(prev, next) {
   );
   if (prevSynced.length !== next.length) return true;
   if (next.length === 0) return false;
-  return prevSynced[prevSynced.length - 1]._id !== next[next.length - 1]._id;
+  if (prevSynced[prevSynced.length - 1]._id !== next[next.length - 1]._id) {
+    return true;
+  }
+  return prevSynced.some((m, i) => Boolean(m.read) !== Boolean(next[i]?.read));
 }
 
 export function ChatProvider({ children }) {
@@ -50,33 +36,67 @@ export function ChatProvider({ children }) {
   const [messages, setMessages] = useState([]);
   const [unreadCounts, setUnreadCounts] = useState({});
   const [latestIncomingAt, setLatestIncomingAt] = useState({});
+  const [isPartnerTyping, setIsPartnerTyping] = useState(false);
   const [loadingUsers, setLoadingUsers] = useState(false);
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [error, setError] = useState("");
 
   const selectedUserRef = useRef(selectedUser);
+  const lastTypingSentAtRef = useRef(0);
+  const typingStopTimerRef = useRef(null);
 
   useEffect(() => {
     selectedUserRef.current = selectedUser;
   }, [selectedUser]);
 
-  const markUserRead = useCallback(
-    (partner, timestampMs = Date.now()) => {
+  const sendTypingStatus = useCallback(
+    async (partner, isTyping) => {
       if (!user?.username || !partner) return;
-      const readMap = loadReadMap(user.username);
-      if ((readMap[partner] || 0) < timestampMs) {
-        readMap[partner] = timestampMs;
-        saveReadMap(user.username, readMap);
+      try {
+        await api.post("/typing", {
+          sender: user.username,
+          receiver: partner,
+          isTyping,
+        });
+      } catch {
+        // Ignore transient typing update errors
       }
-      setUnreadCounts((prev) => {
-        if (!prev[partner]) return prev;
-        const next = { ...prev };
-        delete next[partner];
-        return next;
-      });
     },
     [user?.username]
   );
+
+  const stopTyping = useCallback(
+    (partner = selectedUserRef.current) => {
+      if (typingStopTimerRef.current) {
+        clearTimeout(typingStopTimerRef.current);
+        typingStopTimerRef.current = null;
+      }
+      if (lastTypingSentAtRef.current > 0 && partner) {
+        lastTypingSentAtRef.current = 0;
+        sendTypingStatus(partner, false);
+      }
+    },
+    [sendTypingStatus]
+  );
+
+  const notifyTyping = useCallback(() => {
+    const partner = selectedUserRef.current;
+    if (!user?.username || !partner) return;
+
+    const now = Date.now();
+    if (now - lastTypingSentAtRef.current >= TYPING_THROTTLE_MS) {
+      lastTypingSentAtRef.current = now;
+      sendTypingStatus(partner, true);
+    }
+
+    if (typingStopTimerRef.current) {
+      clearTimeout(typingStopTimerRef.current);
+    }
+    typingStopTimerRef.current = setTimeout(() => {
+      lastTypingSentAtRef.current = 0;
+      sendTypingStatus(partner, false);
+    }, TYPING_STOP_DELAY_MS);
+  }, [user?.username, sendTypingStatus]);
 
   const fetchUsers = useCallback(
     async ({ showLoader = true } = {}) => {
@@ -111,29 +131,19 @@ export function ChatProvider({ children }) {
       });
       if (!Array.isArray(data)) return;
 
-      const readMap = loadReadMap(user.username);
       const nextUnread = {};
       const nextLatest = {};
 
       for (const item of data) {
         if (!item?.sender || !item?.createdAt) continue;
         const msgTime = new Date(item.createdAt).getTime();
-        if (Number.isNaN(msgTime)) continue;
-
-        if (!nextLatest[item.sender] || msgTime > nextLatest[item.sender]) {
-          nextLatest[item.sender] = msgTime;
-        }
-
-        if (item.sender === selectedUserRef.current) {
-          if ((readMap[item.sender] || 0) < msgTime) {
-            readMap[item.sender] = msgTime;
-            saveReadMap(user.username, readMap);
+        if (!Number.isNaN(msgTime)) {
+          if (!nextLatest[item.sender] || msgTime > nextLatest[item.sender]) {
+            nextLatest[item.sender] = msgTime;
           }
-          continue;
         }
 
-        const lastRead = readMap[item.sender] || 0;
-        if (msgTime > lastRead) {
+        if (item.sender !== selectedUserRef.current && item.read === false) {
           nextUnread[item.sender] = (nextUnread[item.sender] || 0) + 1;
         }
       }
@@ -153,19 +163,21 @@ export function ChatProvider({ children }) {
         setError("");
       }
       try {
-        const { data } = await api.get("/messages", {
-          params: { sender: user.username, receiver: partner },
-        });
-        if (selectedUserRef.current !== partner) return;
-        const serverMessages = Array.isArray(data) ? data : [];
+        const [messagesRes, typingRes] = await Promise.all([
+          api.get("/messages", {
+            params: { sender: user.username, receiver: partner },
+          }),
+          api.get("/typing", {
+            params: { sender: partner, receiver: user.username },
+          }),
+        ]);
 
-        const latestServerTime = serverMessages.reduce((max, m) => {
-          const t = m?.createdAt ? new Date(m.createdAt).getTime() : 0;
-          return t > max ? t : max;
-        }, 0);
-        if (latestServerTime > 0) {
-          markUserRead(partner, latestServerTime);
-        }
+        if (selectedUserRef.current !== partner) return;
+
+        const serverMessages = Array.isArray(messagesRes.data)
+          ? messagesRes.data
+          : [];
+        setIsPartnerTyping(Boolean(typingRes.data?.isTyping));
 
         setMessages((prev) => {
           if (!showLoader && !haveMessagesChanged(prev, serverMessages)) {
@@ -187,18 +199,27 @@ export function ChatProvider({ children }) {
         }
       }
     },
-    [user?.username, markUserRead]
+    [user?.username]
   );
 
   const selectUser = useCallback(
     async (username) => {
       if (!user?.username || !username) return;
+      if (selectedUserRef.current && selectedUserRef.current !== username) {
+        stopTyping(selectedUserRef.current);
+      }
       setSelectedUser(username);
       selectedUserRef.current = username;
-      markUserRead(username, Date.now());
+      setIsPartnerTyping(false);
+      setUnreadCounts((prev) => {
+        if (!prev[username]) return prev;
+        const next = { ...prev };
+        delete next[username];
+        return next;
+      });
       await fetchConversation(username, { showLoader: true });
     },
-    [user?.username, markUserRead, fetchConversation]
+    [user?.username, stopTyping, fetchConversation]
   );
 
   useEffect(() => {
@@ -208,6 +229,7 @@ export function ChatProvider({ children }) {
       setMessages([]);
       setUnreadCounts({});
       setLatestIncomingAt({});
+      setIsPartnerTyping(false);
       return;
     }
 
@@ -219,8 +241,11 @@ export function ChatProvider({ children }) {
       fetchIncoming();
     }, SIDEBAR_POLL_MS);
 
-    return () => clearInterval(sidebarTimer);
-  }, [user?.username, fetchUsers, fetchIncoming]);
+    return () => {
+      clearInterval(sidebarTimer);
+      stopTyping();
+    };
+  }, [user?.username, fetchUsers, fetchIncoming, stopTyping]);
 
   useEffect(() => {
     if (!user?.username || !selectedUser) return;
@@ -249,11 +274,14 @@ export function ChatProvider({ children }) {
 
     const tempId = `temp-${Date.now()}`;
     const targetUser = selectedUser;
+    stopTyping(targetUser);
+
     const optimisticMsg = {
       _id: tempId,
       sender: user.username,
       receiver: targetUser,
       message: trimmed,
+      read: false,
       createdAt: new Date().toISOString(),
     };
 
@@ -282,12 +310,14 @@ export function ChatProvider({ children }) {
         selectedUser,
         messages,
         unreadCounts,
+        isPartnerTyping,
         loadingUsers,
         loadingMessages,
         error,
         fetchUsers,
         selectUser,
         sendMessage,
+        notifyTyping,
       }}
     >
       {children}

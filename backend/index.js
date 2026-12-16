@@ -20,6 +20,7 @@ const io = new Server(server,{
     }
 })
 const Messages = require("./models/Messages")
+const Typing = require("./models/Typing")
 
 
 app.use(cors())
@@ -63,6 +64,12 @@ app.get("/messages", ensureDb, async(req,res) =>{
     const {sender,receiver} = req.query
     try{
         res.set("Cache-Control", "no-store")
+        if (sender && receiver) {
+            await Messages.updateMany(
+                { sender: receiver, receiver: sender, read: { $ne: true } },
+                { $set: { read: true, readAt: new Date() } }
+            )
+        }
         const messages = await Messages.find({
             $or:[
                 {sender,receiver},
@@ -86,7 +93,7 @@ app.get("/messages/incoming", ensureDb, async(req,res) =>{
     try{
         res.set("Cache-Control", "no-store")
         const incoming = await Messages.find({receiver})
-            .select("sender createdAt")
+            .select("sender createdAt read")
             .sort({createdAt: -1})
         res.json(incoming)
     }catch(e){
@@ -106,9 +113,49 @@ app.post("/messages", ensureDb, async(req,res) =>{
             message: message.trim()
         })
         const saved = await newMessage.save()
+        await Typing.updateOne(
+            { sender, receiver },
+            { $set: { isTyping: false, updatedAt: new Date() } }
+        )
         res.status(201).json(saved)
     }catch(e){
         return res.status(500).json({message: "Error saving message", error: e.message})
+    }
+})
+
+app.post("/typing", ensureDb, async(req,res) =>{
+    const {sender, receiver, isTyping} = req.body
+    if (!sender || !receiver) {
+        return res.status(400).json({message: "sender and receiver are required"})
+    }
+    try{
+        await Typing.updateOne(
+            { sender, receiver },
+            { $set: { isTyping: Boolean(isTyping), updatedAt: new Date() } },
+            { upsert: true }
+        )
+        res.json({ ok: true })
+    }catch(e){
+        return res.status(500).json({message: "Error updating typing status"})
+    }
+})
+
+app.get("/typing", ensureDb, async(req,res) =>{
+    const {sender, receiver} = req.query
+    if (!sender || !receiver) {
+        return res.status(400).json({message: "sender and receiver are required"})
+    }
+    try{
+        res.set("Cache-Control", "no-store")
+        const status = await Typing.findOne({ sender, receiver })
+        const active = Boolean(
+            status &&
+            status.isTyping &&
+            Date.now() - new Date(status.updatedAt).getTime() < 4000
+        )
+        res.json({ isTyping: active })
+    }catch(e){
+        return res.status(500).json({message: "Error fetching typing status"})
     }
 })
 

@@ -6,11 +6,12 @@ import {
   useRef,
   useState,
 } from "react";
-import { io } from "socket.io-client";
-import api, { API_URL } from "../api/axios";
+import api from "../api/axios";
 import { useAuth } from "./AuthContext";
 
 const ChatContext = createContext(null);
+
+const POLL_INTERVAL_MS = 2500;
 
 export function ChatProvider({ children }) {
   const { user } = useAuth();
@@ -22,7 +23,6 @@ export function ChatProvider({ children }) {
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [error, setError] = useState("");
 
-  const socketRef = useRef(null);
   const selectedUserRef = useRef(selectedUser);
 
   useEffect(() => {
@@ -45,32 +45,53 @@ export function ChatProvider({ children }) {
     }
   }, [user?.username]);
 
+  const fetchConversation = useCallback(
+    async (partner, { showLoader = false } = {}) => {
+      if (!user?.username || !partner) return;
+      if (showLoader) {
+        setLoadingMessages(true);
+        setError("");
+      }
+      try {
+        const { data } = await api.get("/messages", {
+          params: { sender: user.username, receiver: partner },
+        });
+        if (selectedUserRef.current !== partner) return;
+        const serverMessages = Array.isArray(data) ? data : [];
+        setMessages((prev) => {
+          const pending = prev.filter(
+            (m) => typeof m._id === "string" && m._id.startsWith("temp-")
+          );
+          return [...serverMessages, ...pending];
+        });
+      } catch (err) {
+        if (showLoader && selectedUserRef.current === partner) {
+          setError(err.response?.data?.message || "Failed to load messages.");
+          setMessages([]);
+        }
+      } finally {
+        if (showLoader && selectedUserRef.current === partner) {
+          setLoadingMessages(false);
+        }
+      }
+    },
+    [user?.username]
+  );
+
   const selectUser = useCallback(
     async (username) => {
       if (!user?.username || !username) return;
       setSelectedUser(username);
+      selectedUserRef.current = username;
       setUnreadCounts((prev) => {
         if (!prev[username]) return prev;
         const next = { ...prev };
         delete next[username];
         return next;
       });
-
-      setLoadingMessages(true);
-      setError("");
-      try {
-        const { data } = await api.get("/messages", {
-          params: { sender: user.username, receiver: username },
-        });
-        setMessages(Array.isArray(data) ? data : []);
-      } catch (err) {
-        setError(err.response?.data?.message || "Failed to load messages.");
-        setMessages([]);
-      } finally {
-        setLoadingMessages(false);
-      }
+      await fetchConversation(username, { showLoader: true });
     },
-    [user?.username]
+    [user?.username, fetchConversation]
   );
 
   useEffect(() => {
@@ -79,57 +100,54 @@ export function ChatProvider({ children }) {
       setSelectedUser(null);
       setMessages([]);
       setUnreadCounts({});
-      if (socketRef.current) {
-        socketRef.current.disconnect();
-        socketRef.current = null;
-      }
       return;
     }
 
     fetchUsers();
-
-    const socket = io(API_URL);
-    socketRef.current = socket;
-
-    socket.on("receive_message", (data) => {
-      if (!data || data.receiver !== user.username) return;
-
-      if (data.sender === selectedUserRef.current) {
-        setMessages((prev) => [
-          ...prev,
-          { ...data, createdAt: data.createdAt || new Date().toISOString() },
-        ]);
-      } else {
-        setUnreadCounts((prev) => ({
-          ...prev,
-          [data.sender]: (prev[data.sender] || 0) + 1,
-        }));
-      }
-    });
-
-    return () => {
-      socket.disconnect();
-      socketRef.current = null;
-    };
   }, [user?.username, fetchUsers]);
 
-  const sendMessage = (text) => {
+  useEffect(() => {
+    if (!user?.username || !selectedUser) return;
+
+    const timerId = setInterval(() => {
+      fetchConversation(selectedUser, { showLoader: false });
+    }, POLL_INTERVAL_MS);
+
+    return () => clearInterval(timerId);
+  }, [user?.username, selectedUser, fetchConversation]);
+
+  const sendMessage = async (text) => {
     const trimmed = text.trim();
-    if (!trimmed || !user?.username || !selectedUser || !socketRef.current) {
+    if (!trimmed || !user?.username || !selectedUser) {
       return;
     }
 
-    const payload = {
+    const tempId = `temp-${Date.now()}`;
+    const targetUser = selectedUser;
+    const optimisticMsg = {
+      _id: tempId,
       sender: user.username,
-      receiver: selectedUser,
+      receiver: targetUser,
       message: trimmed,
+      createdAt: new Date().toISOString(),
     };
 
-    socketRef.current.emit("send_message", payload);
-    setMessages((prev) => [
-      ...prev,
-      { ...payload, createdAt: new Date().toISOString() },
-    ]);
+    setError("");
+    setMessages((prev) => [...prev, optimisticMsg]);
+
+    try {
+      const { data } = await api.post("/messages", {
+        sender: user.username,
+        receiver: targetUser,
+        message: trimmed,
+      });
+      setMessages((prev) =>
+        prev.map((m) => (m._id === tempId ? data : m))
+      );
+    } catch (err) {
+      setMessages((prev) => prev.filter((m) => m._id !== tempId));
+      setError(err.response?.data?.message || "Failed to send message.");
+    }
   };
 
   return (

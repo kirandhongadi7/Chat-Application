@@ -78,6 +78,24 @@ app.get("/messages", ensureDb, async(req,res) =>{
     }
 })
 
+app.post("/messages", ensureDb, async(req,res) =>{
+    const {sender,receiver,message} = req.body
+    if (!sender || !receiver || !message?.trim()) {
+        return res.status(400).json({message: "sender, receiver, and message are required"})
+    }
+    try{
+        const newMessage = new Messages({
+            sender,
+            receiver,
+            message: message.trim()
+        })
+        const saved = await newMessage.save()
+        res.status(201).json(saved)
+    }catch(e){
+        return res.status(500).json({message: "Error saving message", error: e.message})
+    }
+})
+
 app.get("/users", ensureDb, async(req,res) =>{
     const {currentUser} = req.query;
     try{
